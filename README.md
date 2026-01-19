@@ -25,6 +25,13 @@ cp env.example .env
 # GITHUB_ORG=twlabs
 ```
 
+Create your repo selection file (recommended):
+
+```bash
+cp repos.example.json repos.json
+# edit repos.json as a list of {"repo": "...", "branches": ["...","..."]}
+```
+
 Scan an org:
 
 ```bash
@@ -33,16 +40,38 @@ PYTHONPATH=src python -m gh_workflow_audit --org twlabs
 PYTHONPATH=src python -m gh_workflow_audit
 ```
 
+List all repos visible to your token (debug):
+
+```bash
+PYTHONPATH=src python -m gh_workflow_audit --list-repos --org twlabs
+# include archived/forks too:
+PYTHONPATH=src python -m gh_workflow_audit --list-repos --org twlabs --include-archived --include-forks
+# filter to one repo name:
+PYTHONPATH=src python -m gh_workflow_audit --list-repos --org BritishAirways-Ent --include-archived --include-forks --repo-filter olympus-comm-loy-ba-members
+```
+
 Scan specific repos:
 
 ```bash
 PYTHONPATH=src python -m gh_workflow_audit --repo owner1/repo1 --repo owner2/repo2
 ```
 
+Scan repo(s) from `repos.json` (no flags):
+
+```bash
+PYTHONPATH=src python -m gh_workflow_audit
+```
+
 Write report files:
 
 ```bash
-PYTHONPATH=src python -m gh_workflow_audit --org your-org --md-out out/audit.md --json-out out/audit.json
+PYTHONPATH=src python -m gh_workflow_audit --org your-org --md-out out/gh-actions-audit.md --json-out out/gh-actions-audit.json
+```
+
+Generate an HTML dashboard:
+
+```bash
+PYTHONPATH=src python -m gh_workflow_audit --html-out out/gh-actions-audit.html
 ```
 
 Exit non-zero if broken workflows exist (useful in CI):

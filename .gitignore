@@ -11,4 +11,8 @@ out/
 # Secrets / local env
 .env
 
+# Local repo selection config (non-secret but typically user-specific)
+repos.json
+
+
 

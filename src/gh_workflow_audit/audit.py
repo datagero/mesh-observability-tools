@@ -11,6 +11,7 @@ from .github_api import GitHubAPI, Repo, WorkflowRun
 class Options:
     org: str = ""
     repos: Sequence[str] = ()
+    repo_branches: Optional[Dict[str, List[str]]] = None  # full_name -> branches override
     include_forks: bool = False
     include_archived: bool = False
     max_repos: int = 0
@@ -19,6 +20,9 @@ class Options:
 
 @dataclass
 class Summary:
+    repos_returned: int = 0
+    repos_filtered_out: int = 0
+    repo_branch_targets: int = 0
     repos_scanned: int = 0
     workflows_scanned: int = 0
     broken_workflows: int = 0
@@ -35,10 +39,11 @@ class WorkflowReport:
     status: str = "unknown"  # ok|broken|no_runs|unknown
     reason: str = ""
     checked_branch: str = ""
+    branch_filter_applied: bool = True
 
 
 @dataclass
-class RepoReport:
+class TargetReport:
     owner: str
     name: str
     full_name: str
@@ -46,12 +51,15 @@ class RepoReport:
     default_branch: str
     archived: bool
     fork: bool
+    visibility: str
+    branch: str  # single branch, or "*" for any-branch scan
     workflows: List[WorkflowReport]
 
 
 @dataclass
 class ProblemItem:
     repo: str
+    branch: str = ""
     workflow_name: str = ""
     workflow_path: str = ""
     status: str = ""
@@ -64,7 +72,7 @@ class Report:
     generated_at: str
     options: Dict
     summary: Summary
-    repos: List[RepoReport]
+    targets: List[TargetReport]
     problems: List[ProblemItem]
 
     def to_dict(self) -> Dict:
@@ -82,113 +90,148 @@ class Auditor:
         if (not opts.org.strip()) and (not opts.repos):
             raise ValueError("either org or repos must be provided")
 
-        repos = self._resolve_repos(opts)
-        summary = Summary()
-        repo_reports: List[RepoReport] = []
+        repo_branches = opts.repo_branches or {}
+
+        repos, resolve_stats = self._resolve_repos(opts)
+        summary = Summary(
+            repos_returned=resolve_stats.get("repos_returned", 0),
+            repos_filtered_out=resolve_stats.get("repos_filtered_out", 0),
+        )
+        targets: List[TargetReport] = []
         problems: List[ProblemItem] = []
 
         for repo in repos:
-            try:
-                workflows = self._gh.list_workflows(repo.owner_login, repo.name)
-            except Exception as e:  # noqa: BLE001
-                problems.append(
-                    ProblemItem(repo=repo.full_name, status="unknown", reason=f"failed to list workflows: {e}")
-                )
-                continue
+            branches = _branches_for_repo(repo=repo, opts=opts, repo_branches=repo_branches)
+            summary.repo_branch_targets += len(branches)
 
-            rr = RepoReport(
-                owner=repo.owner_login,
-                name=repo.name,
-                full_name=repo.full_name,
-                html_url=repo.html_url,
-                default_branch=repo.default_branch,
-                archived=repo.archived,
-                fork=repo.fork,
-                workflows=[],
-            )
+            for branch in branches:
+                branch_filter_applied = branch != "*"
+                branch_param = branch if branch_filter_applied else ""
 
-            for wf in workflows:
-                summary.workflows_scanned += 1
-                checked_branch = repo.default_branch if opts.default_branch_only else ""
                 try:
-                    runs = self._gh.list_workflow_runs(repo.owner_login, repo.name, wf.id, checked_branch, per_page=1)
+                    workflows = self._gh.list_workflows(repo.owner_login, repo.name)
                 except Exception as e:  # noqa: BLE001
-                    rr.workflows.append(
-                        WorkflowReport(
-                            id=wf.id,
-                            name=wf.name,
-                            path=wf.path,
-                            state=wf.state,
-                            status="unknown",
-                            reason=f"failed to list runs: {e}",
-                            checked_branch=checked_branch,
-                        )
-                    )
                     problems.append(
                         ProblemItem(
                             repo=repo.full_name,
-                            workflow_name=wf.name,
-                            workflow_path=wf.path,
+                            branch=branch,
                             status="unknown",
-                            reason=f"failed to list runs: {e}",
+                            reason=f"failed to list workflows: {e}",
                         )
                     )
                     continue
 
-                wr = WorkflowReport(
-                    id=wf.id, name=wf.name, path=wf.path, state=wf.state, checked_branch=checked_branch
+                tr = TargetReport(
+                    owner=repo.owner_login,
+                    name=repo.name,
+                    full_name=repo.full_name,
+                    html_url=repo.html_url,
+                    default_branch=repo.default_branch,
+                    archived=repo.archived,
+                    fork=repo.fork,
+                    visibility=repo.visibility,
+                    branch=branch,
+                    workflows=[],
                 )
 
-                if not runs:
-                    wr.status = "no_runs"
-                    wr.reason = (
-                        "no workflow runs found (new workflow, disabled Actions, or no triggers on the checked branch)"
-                    )
-                    summary.no_runs_workflows += 1
-                    rr.workflows.append(wr)
-                    problems.append(
-                        ProblemItem(
-                            repo=repo.full_name,
-                            workflow_name=wf.name,
-                            workflow_path=wf.path,
-                            status=wr.status,
-                            reason=wr.reason,
+                for wf in workflows:
+                    summary.workflows_scanned += 1
+                    try:
+                        runs = self._gh.list_workflow_runs(
+                            repo.owner_login,
+                            repo.name,
+                            wf.id,
+                            branch_param if branch_filter_applied else None,
+                            per_page=1,
                         )
-                    )
-                    continue
-
-                latest = runs[0]
-                status, reason = classify_latest_run(latest)
-                wr.status = status
-                wr.reason = reason
-                wr.latest_run = _workflow_run_to_dict(latest)
-                rr.workflows.append(wr)
-
-                if status == "broken":
-                    summary.broken_workflows += 1
-                    problems.append(
-                        ProblemItem(
-                            repo=repo.full_name,
-                            workflow_name=wf.name,
-                            workflow_path=wf.path,
-                            status=status,
-                            reason=reason,
-                            run_url=latest.html_url,
+                    except Exception as e:  # noqa: BLE001
+                        tr.workflows.append(
+                            WorkflowReport(
+                                id=wf.id,
+                                name=wf.name,
+                                path=wf.path,
+                                state=wf.state,
+                                status="unknown",
+                                reason=f"failed to list runs: {e}",
+                                checked_branch=branch,
+                                branch_filter_applied=branch_filter_applied,
+                            )
                         )
+                        problems.append(
+                            ProblemItem(
+                                repo=repo.full_name,
+                                branch=branch,
+                                workflow_name=wf.name,
+                                workflow_path=wf.path,
+                                status="unknown",
+                                reason=f"failed to list runs: {e}",
+                            )
+                        )
+                        continue
+
+                    wr = WorkflowReport(
+                        id=wf.id,
+                        name=wf.name,
+                        path=wf.path,
+                        state=wf.state,
+                        checked_branch=branch,
+                        branch_filter_applied=branch_filter_applied,
                     )
+
+                    if not runs:
+                        wr.status = "no_runs"
+                        if branch_filter_applied:
+                            wr.reason = f"hasn't run this workflow on selected branch '{branch}'"
+                        else:
+                            wr.reason = "hasn't run this workflow on any branch"
+                        summary.no_runs_workflows += 1
+                        tr.workflows.append(wr)
+                        problems.append(
+                            ProblemItem(
+                                repo=repo.full_name,
+                                branch=branch,
+                                workflow_name=wf.name,
+                                workflow_path=wf.path,
+                                status=wr.status,
+                                reason=wr.reason,
+                            )
+                        )
+                        continue
+
+                    latest = runs[0]
+                    status, reason = classify_latest_run(latest)
+                    wr.status = status
+                    wr.reason = reason
+                    wr.latest_run = _workflow_run_to_dict(latest)
+                    tr.workflows.append(wr)
+
+                    if status == "broken":
+                        summary.broken_workflows += 1
+                        problems.append(
+                            ProblemItem(
+                                repo=repo.full_name,
+                                branch=branch,
+                                workflow_name=wf.name,
+                                workflow_path=wf.path,
+                                status=status,
+                                reason=reason,
+                                run_url=latest.html_url,
+                            )
+                        )
+
+                targets.append(tr)
 
             summary.repos_scanned += 1
-            repo_reports.append(rr)
 
         return Report(
             generated_at=datetime.now(timezone.utc).isoformat(),
             options=asdict(opts),
             summary=summary,
-            repos=repo_reports,
+            targets=targets,
             problems=problems,
         )
 
-    def _resolve_repos(self, opts: Options) -> List[Repo]:
+    def _resolve_repos(self, opts: Options) -> Tuple[List[Repo], Dict[str, int]]:
         if opts.repos:
             out: List[Repo] = []
             for full in opts.repos:
@@ -200,10 +243,23 @@ class Auditor:
                     continue
                 out.append(repo)
                 if opts.max_repos > 0 and len(out) >= opts.max_repos:
-                    return out[: opts.max_repos]
-            return out
+                    return out[: opts.max_repos], {"repos_returned": len(opts.repos), "repos_filtered_out": 0}
+            return out, {"repos_returned": len(opts.repos), "repos_filtered_out": 0}
 
-        return self._gh.list_org_repos(opts.org, opts.include_forks, opts.include_archived, opts.max_repos)
+        raw = self._gh.list_org_repos_raw(opts.org, max_repos=0)
+        filtered: List[Repo] = []
+        filtered_out = 0
+        for r in raw:
+            if (not opts.include_forks) and r.fork:
+                filtered_out += 1
+                continue
+            if (not opts.include_archived) and r.archived:
+                filtered_out += 1
+                continue
+            filtered.append(r)
+            if opts.max_repos > 0 and len(filtered) >= opts.max_repos:
+                return filtered[: opts.max_repos], {"repos_returned": len(raw), "repos_filtered_out": filtered_out}
+        return filtered, {"repos_returned": len(raw), "repos_filtered_out": filtered_out}
 
 
 def classify_latest_run(r: WorkflowRun) -> Tuple[str, str]:
@@ -242,5 +298,15 @@ def _split_owner_repo(full: str) -> Tuple[str, str]:
     if not owner or not name:
         raise ValueError(f'invalid repo "{full}" (expected owner/name)')
     return owner, name
+
+
+def _branches_for_repo(repo: Repo, opts: Options, repo_branches: Dict[str, List[str]]) -> List[str]:
+    override = repo_branches.get(repo.full_name) or []
+    override = [b.strip() for b in override if (b or "").strip()]
+    if override:
+        return override
+    if opts.default_branch_only:
+        return [repo.default_branch]
+    return ["*"]
 
 

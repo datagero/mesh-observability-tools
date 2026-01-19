@@ -19,6 +19,7 @@ class Repo:
     fork: bool
     default_branch: str
     private: bool
+    visibility: str  # public|private|internal (may be empty if not returned)
     html_url: str
 
 
@@ -55,9 +56,7 @@ class GitHubAPI:
             }
         )
 
-    def list_org_repos(
-        self, org: str, include_forks: bool, include_archived: bool, max_repos: int
-    ) -> List[Repo]:
+    def list_org_repos_raw(self, org: str, max_repos: int = 0) -> List[Repo]:
         url = f"{self._base_url}/orgs/{org}/repos"
         params = {"per_page": 100, "type": "all", "sort": "full_name", "direction": "asc"}
 
@@ -65,10 +64,6 @@ class GitHubAPI:
         for page_items, _next_url in self._get_paged(url, params=params):
             for raw in page_items:
                 r = _parse_repo(raw)
-                if (not include_forks) and r.fork:
-                    continue
-                if (not include_archived) and r.archived:
-                    continue
                 out.append(r)
                 if max_repos > 0 and len(out) >= max_repos:
                     return out[:max_repos]
@@ -143,6 +138,7 @@ def _parse_repo(raw: Dict[str, Any]) -> Repo:
         fork=bool(raw.get("fork", False)),
         default_branch=raw.get("default_branch", ""),
         private=bool(raw.get("private", False)),
+        visibility=str(raw.get("visibility", "")),
         html_url=raw.get("html_url", ""),
     )
 
