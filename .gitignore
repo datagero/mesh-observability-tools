@@ -1,0 +1,14 @@
+.DS_Store
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Outputs
+out/
+
+# Secrets / local env
+.env
+
+
