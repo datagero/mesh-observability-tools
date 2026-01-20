@@ -29,7 +29,8 @@ Create your repo selection file (recommended):
 
 ```bash
 cp repos.example.json repos.json
-# edit repos.json as a list of {"repo": "...", "branches": ["...","..."]}
+# edit repos.json as a list of:
+#   {"repo": "...", "branches": ["...","..."], "workflows": ["Workflow Name 1", {"name":"Workflow Name 2", "latest_by_input": true, "max_runs": 500}]}
 ```
 
 Scan an org:

@@ -35,6 +35,7 @@ class Workflow:
 class WorkflowRun:
     id: int
     html_url: str
+    display_title: str
     status: str
     conclusion: Optional[str]
     event: str
@@ -80,11 +81,18 @@ class GitHubAPI:
         return [_parse_workflow(w) for w in raw.get("workflows", [])]
 
     def list_workflow_runs(
-        self, owner: str, repo: str, workflow_id: int, branch: str | None, per_page: int = 1
+        self,
+        owner: str,
+        repo: str,
+        workflow_id: int,
+        branch: str | None,
+        per_page: int = 1,
+        page: int = 1,
     ) -> List[WorkflowRun]:
         per_page = max(1, min(per_page, 100))
+        page = max(1, int(page))
         url = f"{self._base_url}/repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs"
-        params: Dict[str, Any] = {"per_page": per_page}
+        params: Dict[str, Any] = {"per_page": per_page, "page": page}
         if branch:
             params["branch"] = branch
         raw = self._get_json(url, params=params)
@@ -156,6 +164,7 @@ def _parse_workflow_run(raw: Dict[str, Any]) -> WorkflowRun:
     return WorkflowRun(
         id=int(raw.get("id", 0)),
         html_url=raw.get("html_url", ""),
+        display_title=str(raw.get("display_title", "")),
         status=str(raw.get("status", "")),
         conclusion=raw.get("conclusion", None),
         event=str(raw.get("event", "")),

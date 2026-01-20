@@ -12,6 +12,7 @@ class Options:
     org: str = ""
     repos: Sequence[str] = ()
     repo_branches: Optional[Dict[str, List[str]]] = None  # full_name -> branches override
+    repo_workflows: Optional[Dict[str, List[Dict]]] = None  # full_name -> workflow specs
     include_forks: bool = False
     include_archived: bool = False
     max_repos: int = 0
@@ -25,6 +26,7 @@ class Summary:
     repo_branch_targets: int = 0
     repos_scanned: int = 0
     workflows_scanned: int = 0
+    workflows_configured: int = 0
     broken_workflows: int = 0
     no_runs_workflows: int = 0
 
@@ -36,7 +38,8 @@ class WorkflowReport:
     path: str
     state: str
     latest_run: Optional[Dict] = None
-    status: str = "unknown"  # ok|broken|no_runs|unknown
+    latest_by_input: Optional[List[Dict]] = None  # [{key,status,reason,latest_run}]
+    status: str = "unknown"  # ok|broken|no_runs|missing_workflow|unknown
     reason: str = ""
     checked_branch: str = ""
     branch_filter_applied: bool = True
@@ -60,6 +63,7 @@ class TargetReport:
 class ProblemItem:
     repo: str
     branch: str = ""
+    group: str = ""  # input/display_title key (when using latest_by_input)
     workflow_name: str = ""
     workflow_path: str = ""
     status: str = ""
@@ -91,6 +95,7 @@ class Auditor:
             raise ValueError("either org or repos must be provided")
 
         repo_branches = opts.repo_branches or {}
+        repo_workflows = opts.repo_workflows or {}
 
         repos, resolve_stats = self._resolve_repos(opts)
         summary = Summary(
@@ -121,6 +126,26 @@ class Auditor:
                     )
                     continue
 
+                workflows_filter = repo_workflows.get(repo.full_name) or []
+                wf_specs: List[Tuple] = []
+                missing_specs: List[Dict] = []
+                if workflows_filter:
+                    # Filter & keep per-workflow configuration.
+                    api_map = {_norm_workflow_name(w.name): w for w in workflows}
+                    for spec in workflows_filter:
+                        name = str(spec.get("name", "")).strip()
+                        if not name:
+                            continue
+                        summary.workflows_configured += 1
+                        w = api_map.get(_norm_workflow_name(name))
+                        if w is None:
+                            missing_specs.append({"name": name})
+                        else:
+                            wf_specs.append((w, spec))
+                else:
+                    wf_specs = [(w, {}) for w in workflows]
+                    missing_specs = []
+
                 tr = TargetReport(
                     owner=repo.owner_login,
                     name=repo.name,
@@ -134,8 +159,37 @@ class Auditor:
                     workflows=[],
                 )
 
-                for wf in workflows:
+                # Add synthetic entries for configured workflows that don't exist in the repo.
+                for ms in missing_specs:
+                    missing_name = str(ms.get("name", "")).strip() or "unknown"
+                    tr.workflows.append(
+                        WorkflowReport(
+                            id=0,
+                            name=missing_name,
+                            path="",
+                            state="",
+                            status="missing_workflow",
+                            reason="configured workflow name not found in this repo",
+                            checked_branch=branch,
+                            branch_filter_applied=branch_filter_applied,
+                        )
+                    )
+                    problems.append(
+                        ProblemItem(
+                            repo=repo.full_name,
+                            branch=branch,
+                            workflow_name=missing_name,
+                            workflow_path="",
+                            status="missing_workflow",
+                            reason="configured workflow name not found in this repo",
+                        )
+                    )
+
+                for wf, spec in wf_specs:
                     summary.workflows_scanned += 1
+                    latest_by_input = bool(spec.get("latest_by_input", False))
+                    max_runs = int(spec.get("max_runs", spec.get("runs_per_branch", 50)) or 50)
+                    max_runs = max(1, min(max_runs, 2000))
                     try:
                         runs = self._gh.list_workflow_runs(
                             repo.owner_login,
@@ -198,26 +252,67 @@ class Auditor:
                         )
                         continue
 
-                    latest = runs[0]
-                    status, reason = classify_latest_run(latest)
-                    wr.status = status
-                    wr.reason = reason
-                    wr.latest_run = _workflow_run_to_dict(latest)
-                    tr.workflows.append(wr)
-
-                    if status == "broken":
-                        summary.broken_workflows += 1
-                        problems.append(
-                            ProblemItem(
-                                repo=repo.full_name,
-                                branch=branch,
-                                workflow_name=wf.name,
-                                workflow_path=wf.path,
-                                status=status,
-                                reason=reason,
-                                run_url=latest.html_url,
-                            )
+                    if latest_by_input:
+                        all_runs = _fetch_runs_for_titles(
+                            gh=self._gh,
+                            owner=repo.owner_login,
+                            repo=repo.name,
+                            workflow_id=wf.id,
+                            branch=(branch_param if branch_filter_applied else None),
+                            max_runs=max_runs,
                         )
+                        grouped = _latest_by_display_title(all_runs)
+                        wr.latest_by_input = []
+                        any_broken = False
+                        for key, latest in grouped:
+                            st, rsn = classify_latest_run(latest)
+                            wr.latest_by_input.append(
+                                {
+                                    "key": key,
+                                    "status": st,
+                                    "reason": rsn,
+                                    "latest_run": _workflow_run_to_dict(latest),
+                                }
+                            )
+                            if st == "broken":
+                                any_broken = True
+                                summary.broken_workflows += 1
+                                problems.append(
+                                    ProblemItem(
+                                        repo=repo.full_name,
+                                        branch=branch,
+                                        group=key,
+                                        workflow_name=wf.name,
+                                        workflow_path=wf.path,
+                                        status=st,
+                                        reason=rsn,
+                                        run_url=latest.html_url,
+                                    )
+                                )
+                        wr.status = "broken" if any_broken else "ok"
+                        wr.reason = f"latest per input-title (display_title), scanned_runs={min(len(all_runs), max_runs)}"
+                        tr.workflows.append(wr)
+                    else:
+                        latest = runs[0]
+                        status, reason = classify_latest_run(latest)
+                        wr.status = status
+                        wr.reason = reason
+                        wr.latest_run = _workflow_run_to_dict(latest)
+                        tr.workflows.append(wr)
+
+                        if status == "broken":
+                            summary.broken_workflows += 1
+                            problems.append(
+                                ProblemItem(
+                                    repo=repo.full_name,
+                                    branch=branch,
+                                    workflow_name=wf.name,
+                                    workflow_path=wf.path,
+                                    status=status,
+                                    reason=reason,
+                                    run_url=latest.html_url,
+                                )
+                            )
 
                 targets.append(tr)
 
@@ -279,6 +374,7 @@ def _workflow_run_to_dict(r: WorkflowRun) -> Dict:
     return {
         "id": r.id,
         "html_url": r.html_url,
+        "display_title": r.display_title,
         "status": r.status,
         "conclusion": r.conclusion,
         "event": r.event,
@@ -298,6 +394,55 @@ def _split_owner_repo(full: str) -> Tuple[str, str]:
     if not owner or not name:
         raise ValueError(f'invalid repo "{full}" (expected owner/name)')
     return owner, name
+
+
+def _norm_workflow_name(name: str) -> str:
+    return " ".join((name or "").strip().split()).lower()
+
+
+def _latest_by_display_title(runs: List[WorkflowRun]) -> List[Tuple[str, WorkflowRun]]:
+    """
+    Group by run.display_title (fallback to event/head_branch) and return the latest run per key.
+    """
+    best: Dict[str, WorkflowRun] = {}
+    for r in runs:
+        key = (r.display_title or "").strip()
+        if not key:
+            key = f"{(r.event or '').strip()}:{(r.head_branch or '').strip()}"
+        prev = best.get(key)
+        if prev is None or r.created_at > prev.created_at:
+            best[key] = r
+    items = list(best.items())
+    items.sort(key=lambda kv: kv[1].created_at, reverse=True)
+    return items
+
+
+def _fetch_runs_for_titles(
+    gh: GitHubAPI,
+    owner: str,
+    repo: str,
+    workflow_id: int,
+    branch: Optional[str],
+    max_runs: int,
+) -> List[WorkflowRun]:
+    """
+    Fetch up to max_runs workflow runs (paged) so we can discover all unique display_title values
+    in the scanned history, and then pick the latest run per title.
+    """
+    per_page = 100
+    out: List[WorkflowRun] = []
+    page = 1
+    while len(out) < max_runs:
+        batch = gh.list_workflow_runs(owner, repo, workflow_id, branch=branch, per_page=per_page, page=page)
+        if not batch:
+            break
+        out.extend(batch)
+        if len(batch) < per_page:
+            break
+        page += 1
+        if page > 50:  # safety cap
+            break
+    return out[:max_runs]
 
 
 def _branches_for_repo(repo: Repo, opts: Options, repo_branches: Dict[str, List[str]]) -> List[str]:

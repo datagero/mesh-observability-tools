@@ -81,13 +81,20 @@ def render_html(report: Report) -> str:
     Self-contained HTML dashboard.
     """
     # Aggregate counts.
-    status_counts = {"ok": 0, "broken": 0, "no_runs": 0, "unknown": 0}
+    status_counts = {"ok": 0, "broken": 0, "no_runs": 0, "missing_workflow": 0, "unknown": 0}
     for t in report.targets:
         for wf in t.workflows:
-            status = (wf.status or "unknown").strip().lower()
-            if status not in status_counts:
-                status = "unknown"
-            status_counts[status] += 1
+            if wf.latest_by_input:
+                for it in wf.latest_by_input:
+                    status = str(it.get("status", "unknown")).strip().lower()
+                    if status not in status_counts:
+                        status = "unknown"
+                    status_counts[status] += 1
+            else:
+                status = (wf.status or "unknown").strip().lower()
+                if status not in status_counts:
+                    status = "unknown"
+                status_counts[status] += 1
 
     total_wf = sum(status_counts.values())
     total_targets = len(report.targets)
@@ -101,6 +108,7 @@ def render_html(report: Report) -> str:
             "ok": "badge ok",
             "broken": "badge broken",
             "no_runs": "badge no-runs",
+            "missing_workflow": "badge missing",
             "unknown": "badge unknown",
         }.get(s, "badge unknown")
         return f'<span class="{cls}">{esc(s or "unknown")}</span>'
@@ -141,6 +149,7 @@ def render_html(report: Report) -> str:
           --ok: #2ecc71;
           --broken: #ff4d4f;
           --noRuns: #f5c542;
+          --missing: #b07cff;
           --unknown: #9aa3b2;
           --link: #8ab4ff;
         }
@@ -181,6 +190,7 @@ def render_html(report: Report) -> str:
         .badge.ok { background: rgba(46,204,113,0.15); color: var(--ok); border: 1px solid rgba(46,204,113,0.35); }
         .badge.broken { background: rgba(255,77,79,0.15); color: var(--broken); border: 1px solid rgba(255,77,79,0.35); }
         .badge.no-runs { background: rgba(245,197,66,0.15); color: var(--noRuns); border: 1px solid rgba(245,197,66,0.35); }
+        .badge.missing { background: rgba(176,124,255,0.15); color: var(--missing); border: 1px solid rgba(176,124,255,0.35); }
         .badge.unknown { background: rgba(154,163,178,0.15); color: var(--unknown); border: 1px solid rgba(154,163,178,0.35); }
         .muted { color: var(--muted); }
         .small { font-size: 11px; color: var(--muted); }
@@ -189,6 +199,7 @@ def render_html(report: Report) -> str:
         .bar .ok { background: var(--ok); }
         .bar .broken { background: var(--broken); }
         .bar .no_runs { background: var(--noRuns); }
+        .bar .missing_workflow { background: var(--missing); }
         .bar .unknown { background: var(--unknown); }
         """
     )
@@ -202,7 +213,7 @@ def render_html(report: Report) -> str:
     parts.append(f'<div class="sub">Generated: <b>{esc(report.generated_at)}</b></div>')
     parts.append("</div>")
     parts.append(
-        '<div class="sub">Tip: use the filters to focus on <b>broken</b> or <b>no_runs</b> workflows.</div>'
+        '<div class="sub">Tip: use the filters to focus on <b>broken</b>, <b>no_runs</b>, or <b>missing</b> workflows.</div>'
     )
     parts.append("</div>")
 
@@ -213,6 +224,7 @@ def render_html(report: Report) -> str:
     parts.append(_kpi("OK", str(status_counts["ok"])))
     parts.append(_kpi("Broken", str(status_counts["broken"])))
     parts.append(_kpi("No runs", str(status_counts["no_runs"])))
+    parts.append(_kpi("Missing", str(status_counts["missing_workflow"])))
     parts.append(_kpi("Unknown", str(status_counts["unknown"])))
     parts.append("</div>")
 
@@ -225,6 +237,7 @@ def render_html(report: Report) -> str:
     parts.append(f'<div class="ok" style="width:{w(status_counts["ok"]):.4f}%"></div>')
     parts.append(f'<div class="broken" style="width:{w(status_counts["broken"]):.4f}%"></div>')
     parts.append(f'<div class="no_runs" style="width:{w(status_counts["no_runs"]):.4f}%"></div>')
+    parts.append(f'<div class="missing_workflow" style="width:{w(status_counts["missing_workflow"]):.4f}%"></div>')
     parts.append(f'<div class="unknown" style="width:{w(status_counts["unknown"]):.4f}%"></div>')
     parts.append("</div>")
     parts.append("</div>")
@@ -237,6 +250,7 @@ def render_html(report: Report) -> str:
     parts.append('<label><input type="checkbox" id="f_ok" checked> ok</label>')
     parts.append('<label><input type="checkbox" id="f_broken" checked> broken</label>')
     parts.append('<label><input type="checkbox" id="f_no_runs" checked> no_runs</label>')
+    parts.append('<label><input type="checkbox" id="f_missing" checked> missing</label>')
     parts.append('<label><input type="checkbox" id="f_unknown" checked> unknown</label>')
     parts.append('<input type="search" id="q" placeholder="Search repo/workflow/path...">')
     parts.append("</div>")
@@ -247,12 +261,19 @@ def render_html(report: Report) -> str:
         # Default to collapsed; use Expand all if needed.
         parts.append("<details>")
         # Per-target counts
-        c = {"ok": 0, "broken": 0, "no_runs": 0, "unknown": 0}
+        c = {"ok": 0, "broken": 0, "no_runs": 0, "missing_workflow": 0, "unknown": 0}
         for wf in t.workflows:
-            st0 = (wf.status or "unknown").strip().lower()
-            if st0 not in c:
-                st0 = "unknown"
-            c[st0] += 1
+            if wf.latest_by_input:
+                for it in wf.latest_by_input:
+                    st0 = str(it.get("status", "unknown")).strip().lower()
+                    if st0 not in c:
+                        st0 = "unknown"
+                    c[st0] += 1
+            else:
+                st0 = (wf.status or "unknown").strip().lower()
+                if st0 not in c:
+                    st0 = "unknown"
+                c[st0] += 1
         parts.append("<summary>")
         parts.append('<div class="target-title">')
         parts.append(f'<span class="name">{esc(repo_branch)}</span>')
@@ -274,10 +295,12 @@ def render_html(report: Report) -> str:
             parts.append(f'{badge("broken")}<span class="small">{c["broken"]}</span>')
         if c["no_runs"]:
             parts.append(f'{badge("no_runs")}<span class="small">{c["no_runs"]}</span>')
+        if c["missing_workflow"]:
+            parts.append(f'{badge("missing_workflow")}<span class="small">{c["missing_workflow"]}</span>')
         if c["unknown"]:
             parts.append(f'{badge("unknown")}<span class="small">{c["unknown"]}</span>')
         # ok is usually high-signal only when everything is ok
-        if (c["broken"] == 0) and (c["no_runs"] == 0) and (c["unknown"] == 0):
+        if (c["broken"] == 0) and (c["no_runs"] == 0) and (c["missing_workflow"] == 0) and (c["unknown"] == 0):
             parts.append(f'{badge("ok")}<span class="small">{c["ok"]}</span>')
         parts.append("</div>")
         parts.append(f'<a class="small" href="{esc(t.html_url)}" target="_blank" rel="noreferrer">repo link</a>')
@@ -288,13 +311,46 @@ def render_html(report: Report) -> str:
         parts.append('<div class="table-wrap">')
         parts.append('<table>')
         parts.append("<thead><tr>")
-        parts.append("<th>Status</th><th>Workflow</th><th>Path</th><th>Latest run</th><th>Reason</th>")
+        parts.append("<th>Status</th><th>Workflow</th><th>Input/Title</th><th>Path</th><th>Latest run</th><th>Reason</th>")
         parts.append("</tr></thead>")
         parts.append("<tbody>")
         for wf in t.workflows:
+            if wf.latest_by_input:
+                for it in wf.latest_by_input:
+                    key = str(it.get("key", "") or "")
+                    st = str(it.get("status", "unknown")).strip().lower()
+                    rsn = str(it.get("reason", "") or "")
+                    latest = (it.get("latest_run") or {}) if isinstance(it, dict) else {}
+                    row_text = f"{repo_branch} {wf.name} {key} {wf.path} {st} {rsn}".lower()
+                    run_url = latest.get("html_url", "")
+                    run_cell = ""
+                    if run_url:
+                        run_cell = f'<a href="{esc(run_url)}" target="_blank" rel="noreferrer">run</a>'
+                        conc = (latest.get("conclusion") or "").strip()
+                        stat = (latest.get("status") or "").strip()
+                        created = fmt_dt(str(latest.get("created_at", "") or ""))
+                        if created:
+                            run_cell += f'<div class="small">{esc(created)}</div>'
+                        if conc or stat:
+                            run_cell += f'<div class="small">{esc(stat)} {esc(conc)}</div>'
+                    else:
+                        run_cell = '<span class="muted">—</span>'
+                    parts.append(
+                        f'<tr class="wf-row" data-status="{esc(st)}" data-text="{esc(row_text)}">'
+                        f"<td>{badge(st)}</td>"
+                        f"<td>{esc(wf.name)}</td>"
+                        f"<td><span class=\"muted\">{esc(key)}</span></td>"
+                        f"<td><span class=\"muted\">{esc(wf.path)}</span></td>"
+                        f"<td>{run_cell}</td>"
+                        f"<td><span class=\"muted\">{esc(rsn)}</span></td>"
+                        "</tr>"
+                    )
+                continue
+
             st = (wf.status or "unknown").strip().lower()
-            row_text = f"{repo_branch} {wf.name} {wf.path} {st} {wf.reason}".lower()
             latest = wf.latest_run or {}
+            title = str(latest.get("display_title", "") or "").strip()
+            row_text = f"{repo_branch} {wf.name} {title} {wf.path} {st} {wf.reason}".lower()
             run_url = latest.get("html_url", "")
             run_cell = ""
             if run_url:
@@ -313,6 +369,7 @@ def render_html(report: Report) -> str:
                 f'<tr class="wf-row" data-status="{esc(st)}" data-text="{esc(row_text)}">'
                 f"<td>{badge(st)}</td>"
                 f"<td>{esc(wf.name)}</td>"
+                f"<td><span class=\"muted\">{esc(title) if title else '—'}</span></td>"
                 f"<td><span class=\"muted\">{esc(wf.path)}</span></td>"
                 f"<td>{run_cell}</td>"
                 f"<td><span class=\"muted\">{esc(wf.reason)}</span></td>"
@@ -332,6 +389,7 @@ def render_html(report: Report) -> str:
           const f_ok = document.getElementById('f_ok');
           const f_broken = document.getElementById('f_broken');
           const f_no_runs = document.getElementById('f_no_runs');
+          const f_missing = document.getElementById('f_missing');
           const f_unknown = document.getElementById('f_unknown');
           const expandAll = document.getElementById('expand_all');
           const collapseAll = document.getElementById('collapse_all');
@@ -342,6 +400,7 @@ def render_html(report: Report) -> str:
             if (status === 'ok') return f_ok.checked;
             if (status === 'broken') return f_broken.checked;
             if (status === 'no_runs') return f_no_runs.checked;
+            if (status === 'missing_workflow') return f_missing.checked;
             return f_unknown.checked;
           }
 
@@ -359,6 +418,7 @@ def render_html(report: Report) -> str:
           f_ok.addEventListener('change', apply);
           f_broken.addEventListener('change', apply);
           f_no_runs.addEventListener('change', apply);
+          f_missing.addEventListener('change', apply);
           f_unknown.addEventListener('change', apply);
           expandAll.addEventListener('click', () => { for (const d of details) d.open = true; });
           collapseAll.addEventListener('click', () => { for (const d of details) d.open = false; });
