@@ -1,0 +1,34 @@
+{
+  "defaults": {
+    "latest_by_input": true,
+    "max_runs": 500
+  },
+  "ignore_workflow_name_regexes": ["^_"],
+  "repos": [
+    {
+      "repo": "twlabs/cep-accounts",
+      "branches": ["main", "v1.2.3"],
+      "workflows": {
+        "Deploy Stack": {
+          "run_name_expression": "${{ inputs.action }} ${{ inputs.stack }} to ${{ inputs.aws_account_group }}-${{ inputs.environment }} by @${{ github.actor }} release ${{ github.ref_name }}"
+        }
+      }
+    },
+    {
+      "repo": "twlabs/cep-conference",
+      "branches": ["main"]
+    },
+    {
+      "repo": "twlabs/oidc",
+      "branches": ["main"]
+    },
+    {
+      "repo": "twlabs/okta-jwks-to-pem",
+      "branches": ["main"]
+    },
+    {
+      "repo": "twlabs/oktasdk-python",
+      "branches": ["main"]
+    }
+  ]
+}

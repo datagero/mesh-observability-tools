@@ -161,13 +161,21 @@ def render_html(report: Report) -> str:
         .header { display: flex; gap: 16px; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
         h1 { margin: 0; font-size: 20px; letter-spacing: 0.2px; }
         .sub { color: var(--muted); font-size: 13px; }
-        .kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
-        .kpi { background: linear-gradient(180deg, var(--panel), var(--panel2)); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+        .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-top: 16px; }
+        .kpi { background: linear-gradient(180deg, var(--panel), var(--panel2)); border: 1px solid var(--border); border-radius: 14px; padding: 14px; position: relative; overflow: hidden; min-height: 76px; }
+        .kpi:before { content:""; position:absolute; left:0; top:0; bottom:0; width:4px; background: rgba(255,255,255,0.12); }
+        .kpi.ok:before { background: var(--ok); }
+        .kpi.broken:before { background: var(--broken); }
+        .kpi.no_runs:before { background: var(--noRuns); }
+        .kpi.missing_workflow:before { background: var(--missing); }
+        .kpi.unknown:before { background: var(--unknown); }
         .kpi .label { color: var(--muted); font-size: 12px; }
-        .kpi .value { font-size: 18px; font-weight: 650; margin-top: 6px; }
+        .kpi .value { font-size: 22px; font-weight: 720; margin-top: 6px; letter-spacing: 0.1px; }
+        .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 4px; }
         .filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 18px 0 10px; }
         .filters .chip { background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 999px; padding: 6px 10px; font-size: 12px; color: var(--muted); }
-        .filters input[type="search"] { background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; color: var(--text); min-width: 280px; outline: none; }
+        .filters input[type="search"] { background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; color: var(--text); min-width: 260px; outline: none; }
+        .filters select { background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 10px; padding: 7px 10px; color: var(--text); font-size: 12px; outline: none; }
         .filters label { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
         .btn { background: rgba(255,255,255,0.06); border: 1px solid var(--border); color: var(--text); border-radius: 10px; padding: 7px 10px; font-size: 12px; cursor: pointer; }
         .btn:hover { background: rgba(255,255,255,0.10); }
@@ -219,13 +227,24 @@ def render_html(report: Report) -> str:
 
     # KPIs
     parts.append('<div class="kpis">')
-    parts.append(_kpi("Targets (repo@branch)", str(total_targets)))
-    parts.append(_kpi("Workflows (total)", str(total_wf)))
-    parts.append(_kpi("OK", str(status_counts["ok"])))
-    parts.append(_kpi("Broken", str(status_counts["broken"])))
-    parts.append(_kpi("No runs", str(status_counts["no_runs"])))
-    parts.append(_kpi("Missing", str(status_counts["missing_workflow"])))
-    parts.append(_kpi("Unknown", str(status_counts["unknown"])))
+    def pct(n: int) -> str:
+        return "—" if total_wf == 0 else f"{(100.0 * n / total_wf):.1f}%"
+
+    # Put “problem” KPIs first.
+    parts.append(_kpi("Broken", str(status_counts["broken"]), cls="broken", sub=f"{pct(status_counts['broken'])} of workflows"))
+    parts.append(_kpi("No runs", str(status_counts["no_runs"]), cls="no_runs", sub=f"{pct(status_counts['no_runs'])} of workflows"))
+    parts.append(
+        _kpi(
+            "Missing workflow",
+            str(status_counts["missing_workflow"]),
+            cls="missing_workflow",
+            sub=f"{pct(status_counts['missing_workflow'])} of workflows",
+        )
+    )
+    parts.append(_kpi("Unknown", str(status_counts["unknown"]), cls="unknown", sub=f"{pct(status_counts['unknown'])} of workflows"))
+    parts.append(_kpi("OK", str(status_counts["ok"]), cls="ok", sub=f"{pct(status_counts['ok'])} of workflows"))
+    parts.append(_kpi("Workflows (total)", str(total_wf), cls="", sub="Across all repo@branch targets"))
+    parts.append(_kpi("Targets (repo@branch)", str(total_targets), cls="", sub="Configured scan targets"))
     parts.append("</div>")
 
     # Stacked bar
@@ -252,7 +271,12 @@ def render_html(report: Report) -> str:
     parts.append('<label><input type="checkbox" id="f_no_runs" checked> no_runs</label>')
     parts.append('<label><input type="checkbox" id="f_missing" checked> missing</label>')
     parts.append('<label><input type="checkbox" id="f_unknown" checked> unknown</label>')
-    parts.append('<input type="search" id="q" placeholder="Search repo/workflow/path...">')
+    parts.append('<select id="f_action"><option value="">Action (all)</option></select>')
+    parts.append('<select id="f_stack"><option value="">Stack (all)</option></select>')
+    parts.append('<select id="f_account"><option value="">Account group (all)</option></select>')
+    parts.append('<select id="f_env"><option value="">Environment (all)</option></select>')
+    parts.append('<select id="f_ref"><option value="">Ref (all)</option></select>')
+    parts.append('<input type="search" id="q" placeholder="Search repo/workflow/title/ref...">')
     parts.append("</div>")
 
     # Targets
@@ -284,8 +308,6 @@ def render_html(report: Report) -> str:
             meta_bits.append("archived")
         if t.fork:
             meta_bits.append("fork")
-        if t.default_branch:
-            meta_bits.append(f"default={t.default_branch}")
         if meta_bits:
             parts.append(f'<span class="meta">{esc(" • ".join(meta_bits))}</span>')
         parts.append("</div>")
@@ -311,17 +333,25 @@ def render_html(report: Report) -> str:
         parts.append('<div class="table-wrap">')
         parts.append('<table>')
         parts.append("<thead><tr>")
-        parts.append("<th>Status</th><th>Workflow</th><th>Input/Title</th><th>Path</th><th>Latest run</th><th>Reason</th>")
+        parts.append(
+            "<th>Status</th><th>Workflow</th><th>Action</th><th>Stack</th><th>Account group</th><th>Environment</th><th>Ref</th><th>Latest run</th><th>Reason</th>"
+        )
         parts.append("</tr></thead>")
         parts.append("<tbody>")
         for wf in t.workflows:
             if wf.latest_by_input:
                 for it in wf.latest_by_input:
                     key = str(it.get("key", "") or "")
+                    parsed = it.get("parsed") if isinstance(it.get("parsed"), dict) else {}
+                    action = str((parsed or {}).get("action", "") or "")
+                    stack = str((parsed or {}).get("stack", "") or "")
+                    account = str((parsed or {}).get("aws_account_group", "") or "")
+                    env = str((parsed or {}).get("environment", "") or "")
+                    ref = str((parsed or {}).get("ref", "") or "")
                     st = str(it.get("status", "unknown")).strip().lower()
                     rsn = str(it.get("reason", "") or "")
                     latest = (it.get("latest_run") or {}) if isinstance(it, dict) else {}
-                    row_text = f"{repo_branch} {wf.name} {key} {wf.path} {st} {rsn}".lower()
+                    row_text = f"{repo_branch} {wf.name} {key} {action} {stack} {account} {env} {ref} {st} {rsn}".lower()
                     run_url = latest.get("html_url", "")
                     run_cell = ""
                     if run_url:
@@ -336,13 +366,20 @@ def render_html(report: Report) -> str:
                     else:
                         run_cell = '<span class="muted">—</span>'
                     parts.append(
-                        f'<tr class="wf-row" data-status="{esc(st)}" data-text="{esc(row_text)}">'
+                        f'<tr class="wf-row" data-status="{esc(st)}" data-text="{esc(row_text)}" '
+                        f'data-action="{esc(action)}" data-stack="{esc(stack)}" data-account="{esc(account)}" '
+                        f'data-env="{esc(env)}" data-ref="{esc(ref)}">'
                         f"<td>{badge(st)}</td>"
                         f"<td>{esc(wf.name)}</td>"
-                        f"<td><span class=\"muted\">{esc(key)}</span></td>"
-                        f"<td><span class=\"muted\">{esc(wf.path)}</span></td>"
+                        f"<td><span class=\"muted\">{esc(action) if action else '—'}</span></td>"
+                        f"<td><span class=\"muted\">{esc(stack) if stack else '—'}</span></td>"
+                        f"<td><span class=\"muted\">{esc(account) if account else '—'}</span></td>"
+                        f"<td><span class=\"muted\">{esc(env) if env else '—'}</span></td>"
+                        f"<td><span class=\"muted\">{esc(ref) if ref else '—'}</span></td>"
                         f"<td>{run_cell}</td>"
-                        f"<td><span class=\"muted\">{esc(rsn)}</span></td>"
+                        f"<td><span class=\"muted\">{esc(rsn)}</span>"
+                        + (f'<div class="small">{esc(key)}</div>' if key else "")
+                        + "</td>"
                         "</tr>"
                     )
                 continue
@@ -350,7 +387,13 @@ def render_html(report: Report) -> str:
             st = (wf.status or "unknown").strip().lower()
             latest = wf.latest_run or {}
             title = str(latest.get("display_title", "") or "").strip()
-            row_text = f"{repo_branch} {wf.name} {title} {wf.path} {st} {wf.reason}".lower()
+            parsed = latest.get("parsed") if isinstance(latest.get("parsed"), dict) else {}
+            action = str((parsed or {}).get("action", "") or "")
+            stack = str((parsed or {}).get("stack", "") or "")
+            account = str((parsed or {}).get("aws_account_group", "") or "")
+            env = str((parsed or {}).get("environment", "") or "")
+            ref = str((parsed or {}).get("ref", "") or "")
+            row_text = f"{repo_branch} {wf.name} {title} {action} {stack} {account} {env} {ref} {st} {wf.reason}".lower()
             run_url = latest.get("html_url", "")
             run_cell = ""
             if run_url:
@@ -366,13 +409,20 @@ def render_html(report: Report) -> str:
                 run_cell = '<span class="muted">—</span>'
 
             parts.append(
-                f'<tr class="wf-row" data-status="{esc(st)}" data-text="{esc(row_text)}">'
+                f'<tr class="wf-row" data-status="{esc(st)}" data-text="{esc(row_text)}" '
+                f'data-action="{esc(action)}" data-stack="{esc(stack)}" data-account="{esc(account)}" '
+                f'data-env="{esc(env)}" data-ref="{esc(ref)}">'
                 f"<td>{badge(st)}</td>"
                 f"<td>{esc(wf.name)}</td>"
-                f"<td><span class=\"muted\">{esc(title) if title else '—'}</span></td>"
-                f"<td><span class=\"muted\">{esc(wf.path)}</span></td>"
+                f"<td><span class=\"muted\">{esc(action) if action else '—'}</span></td>"
+                f"<td><span class=\"muted\">{esc(stack) if stack else '—'}</span></td>"
+                f"<td><span class=\"muted\">{esc(account) if account else '—'}</span></td>"
+                f"<td><span class=\"muted\">{esc(env) if env else '—'}</span></td>"
+                f"<td><span class=\"muted\">{esc(ref) if ref else '—'}</span></td>"
                 f"<td>{run_cell}</td>"
-                f"<td><span class=\"muted\">{esc(wf.reason)}</span></td>"
+                f"<td><span class=\"muted\">{esc(wf.reason)}</span>"
+                + (f'<div class="small">{esc(title)}</div>' if title else "")
+                + "</td>"
                 "</tr>"
             )
         parts.append("</tbody></table></div>")
@@ -391,6 +441,11 @@ def render_html(report: Report) -> str:
           const f_no_runs = document.getElementById('f_no_runs');
           const f_missing = document.getElementById('f_missing');
           const f_unknown = document.getElementById('f_unknown');
+          const f_action = document.getElementById('f_action');
+          const f_stack = document.getElementById('f_stack');
+          const f_account = document.getElementById('f_account');
+          const f_env = document.getElementById('f_env');
+          const f_ref = document.getElementById('f_ref');
           const expandAll = document.getElementById('expand_all');
           const collapseAll = document.getElementById('collapse_all');
           const details = Array.from(document.querySelectorAll('details'));
@@ -406,12 +461,70 @@ def render_html(report: Report) -> str:
 
           function apply() {
             const term = (q.value || '').trim().toLowerCase();
+            const wantAction = (f_action.value || '').trim();
+            const wantStack = (f_stack.value || '').trim();
+            const wantAccount = (f_account.value || '').trim();
+            const wantEnv = (f_env.value || '').trim();
+            const wantRef = (f_ref.value || '').trim();
             for (const r of rows) {
               const st = r.getAttribute('data-status') || 'unknown';
               const text = (r.getAttribute('data-text') || '');
-              const show = allowed(st) && (!term || text.includes(term));
+              const a = r.getAttribute('data-action') || '';
+              const s = r.getAttribute('data-stack') || '';
+              const ag = r.getAttribute('data-account') || '';
+              const e = r.getAttribute('data-env') || '';
+              const rf = r.getAttribute('data-ref') || '';
+              const matchFields =
+                (!wantAction || a === wantAction) &&
+                (!wantStack || s === wantStack) &&
+                (!wantAccount || ag === wantAccount) &&
+                (!wantEnv || e === wantEnv) &&
+                (!wantRef || rf === wantRef);
+              const show = allowed(st) && matchFields && (!term || text.includes(term));
               r.style.display = show ? '' : 'none';
             }
+          }
+
+          function fillSelect(sel, values) {
+            const keep = sel.value;
+            const first = sel.options[0]; // "All"
+            sel.innerHTML = '';
+            sel.appendChild(first);
+            for (const v of values) {
+              const opt = document.createElement('option');
+              opt.value = v;
+              opt.textContent = v;
+              sel.appendChild(opt);
+            }
+            // best-effort restore
+            for (const opt of sel.options) {
+              if (opt.value === keep) sel.value = keep;
+            }
+          }
+
+          function buildFilters() {
+            const actions = new Set();
+            const stacks = new Set();
+            const accounts = new Set();
+            const envs = new Set();
+            const refs = new Set();
+            for (const r of rows) {
+              const a = (r.getAttribute('data-action') || '').trim();
+              const s = (r.getAttribute('data-stack') || '').trim();
+              const ag = (r.getAttribute('data-account') || '').trim();
+              const e = (r.getAttribute('data-env') || '').trim();
+              const rf = (r.getAttribute('data-ref') || '').trim();
+              if (a) actions.add(a);
+              if (s) stacks.add(s);
+              if (ag) accounts.add(ag);
+              if (e) envs.add(e);
+              if (rf) refs.add(rf);
+            }
+            fillSelect(f_action, Array.from(actions).sort());
+            fillSelect(f_stack, Array.from(stacks).sort());
+            fillSelect(f_account, Array.from(accounts).sort());
+            fillSelect(f_env, Array.from(envs).sort());
+            fillSelect(f_ref, Array.from(refs).sort());
           }
 
           q.addEventListener('input', apply);
@@ -420,8 +533,14 @@ def render_html(report: Report) -> str:
           f_no_runs.addEventListener('change', apply);
           f_missing.addEventListener('change', apply);
           f_unknown.addEventListener('change', apply);
+          f_action.addEventListener('change', apply);
+          f_stack.addEventListener('change', apply);
+          f_account.addEventListener('change', apply);
+          f_env.addEventListener('change', apply);
+          f_ref.addEventListener('change', apply);
           expandAll.addEventListener('click', () => { for (const d of details) d.open = true; });
           collapseAll.addEventListener('click', () => { for (const d of details) d.open = false; });
+          buildFilters();
           apply();
         })();
         """
@@ -432,7 +551,13 @@ def render_html(report: Report) -> str:
     return "\n".join(parts) + "\n"
 
 
-def _kpi(label: str, value: str) -> str:
-    return f'<div class="kpi"><div class="label">{html.escape(label)}</div><div class="value">{html.escape(value)}</div></div>'
+def _kpi(label: str, value: str, cls: str = "", sub: str = "") -> str:
+    cls_attr = f" {cls}" if cls else ""
+    return (
+        f'<div class="kpi{cls_attr}"><div class="label">{html.escape(label)}</div>'
+        f'<div class="value">{html.escape(value)}</div>'
+        + (f'<div class="sub">{html.escape(sub)}</div>' if sub else "")
+        + "</div>"
+    )
 
 

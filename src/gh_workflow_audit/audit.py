@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -13,6 +14,10 @@ class Options:
     repos: Sequence[str] = ()
     repo_branches: Optional[Dict[str, List[str]]] = None  # full_name -> branches override
     repo_workflows: Optional[Dict[str, List[Dict]]] = None  # full_name -> workflow specs
+    default_latest_by_input: bool = False
+    default_max_runs: int = 50
+    ignore_workflow_name_regexes: List[str] = ()
+    repo_ignore_workflow_name_regexes: Optional[Dict[str, List[str]]] = None  # full_name -> ignore regexes
     include_forks: bool = False
     include_archived: bool = False
     max_repos: int = 0
@@ -96,6 +101,7 @@ class Auditor:
 
         repo_branches = opts.repo_branches or {}
         repo_workflows = opts.repo_workflows or {}
+        repo_ignore = opts.repo_ignore_workflow_name_regexes or {}
 
         repos, resolve_stats = self._resolve_repos(opts)
         summary = Summary(
@@ -127,6 +133,12 @@ class Auditor:
                     continue
 
                 workflows_filter = repo_workflows.get(repo.full_name) or []
+                # Apply ignore patterns only when scanning all workflows (not when an explicit allow-list is provided).
+                if not workflows_filter:
+                    ignore_patterns = list(opts.ignore_workflow_name_regexes or [])
+                    ignore_patterns.extend(repo_ignore.get(repo.full_name) or [])
+                    workflows = _filter_ignored_workflows(workflows, ignore_patterns)
+
                 wf_specs: List[Tuple] = []
                 missing_specs: List[Dict] = []
                 if workflows_filter:
@@ -187,9 +199,10 @@ class Auditor:
 
                 for wf, spec in wf_specs:
                     summary.workflows_scanned += 1
-                    latest_by_input = bool(spec.get("latest_by_input", False))
-                    max_runs = int(spec.get("max_runs", spec.get("runs_per_branch", 50)) or 50)
-                    max_runs = max(1, min(max_runs, 2000))
+                    latest_by_input = bool(spec.get("latest_by_input", opts.default_latest_by_input))
+                    max_runs = int(spec.get("max_runs", spec.get("runs_per_branch", opts.default_max_runs)) or 50)
+                    max_runs = max(1, min(max_runs, 20000))
+                    run_name_expression = str(spec.get("run_name_expression", "") or "").strip()
                     try:
                         runs = self._gh.list_workflow_runs(
                             repo.owner_login,
@@ -261,14 +274,15 @@ class Auditor:
                             branch=(branch_param if branch_filter_applied else None),
                             max_runs=max_runs,
                         )
-                        grouped = _latest_by_display_title(all_runs)
+                        grouped = _latest_by_group_key(all_runs, run_name_expression=run_name_expression)
                         wr.latest_by_input = []
                         any_broken = False
-                        for key, latest in grouped:
+                        for key, latest, parsed in grouped:
                             st, rsn = classify_latest_run(latest)
                             wr.latest_by_input.append(
                                 {
                                     "key": key,
+                                    "parsed": parsed,
                                     "status": st,
                                     "reason": rsn,
                                     "latest_run": _workflow_run_to_dict(latest),
@@ -290,7 +304,10 @@ class Auditor:
                                     )
                                 )
                         wr.status = "broken" if any_broken else "ok"
-                        wr.reason = f"latest per input-title (display_title), scanned_runs={min(len(all_runs), max_runs)}"
+                        wr.reason = (
+                            f"latest per input/title (grouped), scanned_runs={min(len(all_runs), max_runs)}"
+                            + (" (parsed)" if run_name_expression else "")
+                        )
                         tr.workflows.append(wr)
                     else:
                         latest = runs[0]
@@ -400,21 +417,167 @@ def _norm_workflow_name(name: str) -> str:
     return " ".join((name or "").strip().split()).lower()
 
 
-def _latest_by_display_title(runs: List[WorkflowRun]) -> List[Tuple[str, WorkflowRun]]:
+def _filter_ignored_workflows(workflows: List, ignore_patterns: List[str]) -> List:
+    if not ignore_patterns:
+        return workflows
+    compiled: List[re.Pattern] = []
+    for pat in ignore_patterns:
+        try:
+            compiled.append(re.compile(str(pat)))
+        except re.error:
+            continue
+    if not compiled:
+        return workflows
+    out = []
+    for w in workflows:
+        n = w.name or ""
+        if any(p.search(n) for p in compiled):
+            continue
+        out.append(w)
+    return out
+
+
+def _latest_by_group_key(
+    runs: List[WorkflowRun], run_name_expression: str = ""
+) -> List[Tuple[str, WorkflowRun, Dict[str, str]]]:
     """
-    Group by run.display_title (fallback to event/head_branch) and return the latest run per key.
+    Group runs by a derived key (prefer parsed action/stack/env/ref from display_title) and return latest per key.
     """
-    best: Dict[str, WorkflowRun] = {}
+    best: Dict[str, Tuple[WorkflowRun, Dict[str, str]]] = {}
+    rx = _compile_run_name_expression(run_name_expression) if run_name_expression else None
     for r in runs:
-        key = (r.display_title or "").strip()
+        parsed = _parse_display_title(r.display_title or "", rx=rx)
+        key = _group_key(parsed)
+        if not key:
+            key = (r.display_title or "").strip()
         if not key:
             key = f"{(r.event or '').strip()}:{(r.head_branch or '').strip()}"
         prev = best.get(key)
-        if prev is None or r.created_at > prev.created_at:
-            best[key] = r
-    items = list(best.items())
+        if prev is None or r.created_at > prev[0].created_at:
+            best[key] = (r, parsed)
+    items = [(k, v[0], v[1]) for k, v in best.items()]
     items.sort(key=lambda kv: kv[1].created_at, reverse=True)
     return items
+
+
+def _compile_run_name_expression(expr: str) -> Optional[re.Pattern]:
+    expr = (expr or "").strip()
+    if not expr:
+        return None
+
+    # Convert a GitHub Actions `run-name:` expression-ish string to a best-effort regex.
+    # Strategy: keep literal text, and replace `${{ ... }}` blocks with named capture groups
+    # when we recognize the variable.
+    parts: List[str] = []
+    i = 0
+    first_unknown = True
+    while i < len(expr):
+        start = expr.find("${{", i)
+        if start < 0:
+            lit = expr[i:]
+            parts.append(_regex_escape_literal(lit))
+            break
+        lit = expr[i:start]
+        parts.append(_regex_escape_literal(lit))
+        end = expr.find("}}", start)
+        if end < 0:
+            # malformed; treat the rest as literal
+            parts.append(_regex_escape_literal(expr[start:]))
+            break
+        inner = expr[start + 3 : end].strip()
+        group = None
+        if "inputs.stack" in inner or "inputs.cdk_stack" in inner:
+            group = "stack"
+        elif "inputs.environment" in inner:
+            group = "environment"
+        elif "inputs.aws_account_group" in inner:
+            group = "aws_account_group"
+        elif "github.actor" in inner:
+            group = "actor"
+        elif "github.ref_name" in inner:
+            group = "ref"
+        else:
+            if first_unknown:
+                group = "action"
+                first_unknown = False
+        if group:
+            parts.append(fr"(?P<{group}>.+?)")
+        else:
+            parts.append(r".+?")
+        i = end + 2
+
+    pattern = r"^\s*" + "".join(parts) + r"\s*$"
+    try:
+        return re.compile(pattern)
+    except re.error:
+        return None
+
+
+def _regex_escape_literal(s: str) -> str:
+    # Escape, but treat whitespace as flexible.
+    esc = re.escape(s)
+    esc = re.sub(r"(\\\s)+", r"\\s+", esc)
+    return esc
+
+
+def _parse_display_title(title: str, rx: Optional[re.Pattern]) -> Dict[str, str]:
+    title = (title or "").strip()
+    out: Dict[str, str] = {"action": "", "stack": "", "aws_account_group": "", "environment": "", "ref": "", "actor": ""}
+
+    if rx is not None and title:
+        m = rx.match(title)
+        if m:
+            for k, v in (m.groupdict() or {}).items():
+                out[k] = (v or "").strip()
+
+    if title and not (out["action"] or out["stack"] or out["environment"] or out["ref"]):
+        # Fallback heuristic: "<action> <stack> to <env> by @<actor> release <ref>"
+        m = re.match(
+            r"^(?P<action>.+?)\s+(?P<stack>.+?)\s+to\s+(?P<environment>.+?)\s+by\s+@?(?P<actor>.+?)\s+release\s+(?P<ref>.+?)$",
+            title,
+            flags=re.IGNORECASE,
+        )
+        if m:
+            for k, v in (m.groupdict() or {}).items():
+                if k in out:
+                    out[k] = (v or "").strip()
+
+    # If environment is combined like "group-env", split on last '-'.
+    # Also support the case where aws_account_group is already present and environment is like "olympus-oprn-dev":
+    #   aws_account_group="ba", environment="olympus-oprn-dev" => aws_account_group="ba-olympus-oprn", environment="dev"
+    if out["environment"] and "-" in out["environment"]:
+        grp, env = _split_last_hyphen(out["environment"])
+        if grp and env:
+            if out["aws_account_group"]:
+                out["aws_account_group"] = f'{out["aws_account_group"]}-{grp}'.strip("-").strip()
+            else:
+                out["aws_account_group"] = grp
+            out["environment"] = env
+
+    # Normalize whitespace
+    for k in list(out.keys()):
+        out[k] = " ".join((out[k] or "").split())
+    return out
+
+
+def _split_last_hyphen(s: str) -> Tuple[str, str]:
+    s = (s or "").strip()
+    if "-" not in s:
+        return "", ""
+    a, b = s.rsplit("-", 1)
+    return a.strip(), b.strip()
+
+
+def _group_key(parsed: Dict[str, str]) -> str:
+    if not parsed:
+        return ""
+    action = parsed.get("action", "")
+    stack = parsed.get("stack", "")
+    ag = parsed.get("aws_account_group", "")
+    env = parsed.get("environment", "")
+    ref = parsed.get("ref", "")
+    key = "|".join([action, stack, ag, env, ref]).strip("|").strip()
+    return key
 
 
 def _fetch_runs_for_titles(
