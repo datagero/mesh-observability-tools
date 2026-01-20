@@ -6,7 +6,7 @@
   "ignore_workflow_name_regexes": ["^_"],
   "repos": [
     {
-      "repo": "twlabs/cep-accounts",
+      "repo": "owner/service-a",
       "branches": ["main", "v1.2.3"],
       "workflows": {
         "Deploy Stack": {
@@ -15,19 +15,7 @@
       }
     },
     {
-      "repo": "twlabs/cep-conference",
-      "branches": ["main"]
-    },
-    {
-      "repo": "twlabs/oidc",
-      "branches": ["main"]
-    },
-    {
-      "repo": "twlabs/okta-jwks-to-pem",
-      "branches": ["main"]
-    },
-    {
-      "repo": "twlabs/oktasdk-python",
+      "repo": "owner/service-b",
       "branches": ["main"]
     }
   ]
